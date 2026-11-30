@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, field
+import inspect
 from pathlib import Path
 import sys
 import time
@@ -9,7 +10,6 @@ from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
-from rdkit import Chem
 import torch
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -20,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from models.sel_vae_gen import build_selvaegen
 from utils import data_tools
+from utils.chemical_tools import compute_fingerprints, safe_smiles, to_mols
 from utils.data_tools import create_dataloaders, load_tokenizer, reset_loader_epoch
 from utils.experiment_tools import (
     finish_run,
@@ -67,6 +68,8 @@ MODEL_KEYS = ("fusion_dim", "seq_layers", "seq_heads", "seq_ff_dim", "seq_dropou
 OBJECTIVE_KEYS = ("panel_size",)
 REQUIRED_PROTEIN_COLUMNS = {"protein_id", "target_sequence"}
 SEQUENCE_COLUMN_CANDIDATES = ("target_sequence", "sequence", "protein_sequence", "seq", "aa_seq")
+DRUG_ID_COLUMNS = ("drug_id", "compound_id", "ligand_id", "chembl_id", "id")
+SMILES_COLUMN_CANDIDATES = ("smiles", "canonical_smiles", "drug_smiles", "isomeric_smiles", "lig_smiles")
 
 DIM_TO_ENCODER = {
     320: "facebook/esm2_t6_8M_UR50D",
@@ -97,6 +100,7 @@ ProteinEncoder = Callable[[list[str]], torch.Tensor]
 @dataclass
 class SelVAEGenConfig:
     use_selfies: bool = True
+    fp_dim: int = 512
     batch_size: int = 256
     groups_per_batch: int = 16
     epochs: int = 150
@@ -370,20 +374,11 @@ class SelVAEGenModel:
         prot_emb_model = arch.get("prot_emb_model") or _resolve_prot_emb_model(
             dataset, config.encoder_model, resolved_device
         )
+        _ensure_drug_fingerprints(dataset, fp_dim=config.fp_dim)
 
         tokenizer = load_tokenizer(dataset, use_selfies=config.use_selfies)
-        (train_loader, val_loader, test_loader), (train_table, val_table, _) = create_dataloaders(
-            dataset,
-            tokenizer=tokenizer,
-            batch_size=config.batch_size,
-            train_frac=config.train_frac,
-            val_frac=config.val_frac,
-            test_frac=config.test_frac,
-            random_state=config.seed,
-            device=resolved_device,
-            groups_per_batch=config.groups_per_batch,
-            restrict_drug_ids=None,
-            prot_emb_model=prot_emb_model,
+        (train_loader, val_loader, test_loader), (train_table, val_table, _) = _build_dataloaders(
+            dataset, tokenizer, config, resolved_device, prot_emb_model
         )
 
         _, model_params, objective_params, loss_params = _split_params(config.params)
@@ -461,6 +456,74 @@ def _extract_dataset_sequences(data_dir):
     return None
 
 
+def _compute_dataset_fingerprints(smiles_series, indices = None, fp_dim = 512):
+    n_rows = (int(max(indices)) + 1) if indices is not None and len(indices) > 0 else len(smiles_series)
+    matrix = None
+    row_iter = zip(indices, smiles_series) if indices is not None else enumerate(smiles_series)
+
+    for row_idx, smi in row_iter:
+        if not isinstance(smi, str) or not smi.strip():
+            continue
+        try:
+            fp = compute_fingerprints(smi.strip(), fp_dim=fp_dim, device="cpu")
+        except ValueError:
+            continue
+
+        if matrix is None:
+            matrix = torch.zeros((n_rows, int(fp.numel())), dtype=torch.float32)
+        matrix[int(row_idx)] = fp
+
+    if matrix is None:
+        matrix = torch.zeros((n_rows, 3 * fp_dim + 167), dtype=torch.float32)
+
+    return matrix
+
+
+def _ensure_drug_fingerprints(dataset, fp_dim = 512):
+    """Ensure `data/<dataset>/drug_fingerprints.pt` exists, computing fingerprints via `chemical_tools` if needed."""
+    data_dir = _dataset_dir(dataset)
+    fp_path = data_dir / "drug_fingerprints.pt"
+    if fp_path.exists():
+        return fp_path
+
+    drugs_csv = data_dir / "drugs.csv"
+    if drugs_csv.exists():
+        df = pd.read_csv(drugs_csv)
+        smi_col = next((c for c in SMILES_COLUMN_CANDIDATES if c in df.columns), None)
+        if smi_col is not None:
+            id_col = next(
+                (c for c in DRUG_ID_COLUMNS if c in df.columns and pd.api.types.is_integer_dtype(df[c])),
+                None,
+            )
+            indices = df[id_col].astype(int).tolist() if id_col is not None else None
+            print(f"Precomputing drug fingerprints -> {fp_path}")
+            tensor = _compute_dataset_fingerprints(df[smi_col].tolist(), indices=indices, fp_dim=fp_dim)
+            torch.save(tensor, fp_path)
+            return fp_path
+
+    for candidate in sorted(data_dir.glob("*.csv")):
+        df = pd.read_csv(candidate)
+        smi_col = next((c for c in SMILES_COLUMN_CANDIDATES if c in df.columns), None)
+        id_col = next(
+            (c for c in DRUG_ID_COLUMNS if c in df.columns and pd.api.types.is_integer_dtype(df[c])),
+            None,
+        )
+        if smi_col is not None and id_col is not None:
+            dedup = df.drop_duplicates(subset=[id_col])
+            print(f"Precomputing drug fingerprints -> {fp_path}")
+            tensor = _compute_dataset_fingerprints(
+                dedup[smi_col].tolist(),
+                indices=dedup[id_col].astype(int).tolist(),
+                fp_dim=fp_dim,
+            )
+            torch.save(tensor, fp_path)
+            return fp_path
+
+    raise FileNotFoundError(
+        f"Missing {fp_path} and could not find a CSV with SMILES in {data_dir} to compute fingerprints."
+    )
+
+
 def _resolve_prot_emb_model(dataset, encoder_model, device, protein_encoder = None):
     """Find an existing `protein_embs_<model>.pt` file or compute & cache it from dataset sequences."""
     data_dir = _dataset_dir(dataset)
@@ -507,6 +570,58 @@ def _resolve_prot_emb_model(dataset, encoder_model, device, protein_encoder = No
     embs = embedder(sequences).cpu()
     torch.save(embs, target_path)
     return target_key
+
+
+def _build_dataloaders(dataset, tokenizer, config, device, prot_emb_model):
+    """Call `create_dataloaders`, relaxing interaction-count filters if a small dataset yields 0 rows."""
+    loaders, tables = create_dataloaders(
+        dataset,
+        tokenizer=tokenizer,
+        batch_size=config.batch_size,
+        train_frac=config.train_frac,
+        val_frac=config.val_frac,
+        test_frac=config.test_frac,
+        random_state=config.seed,
+        device=device,
+        groups_per_batch=config.groups_per_batch,
+        restrict_drug_ids=None,
+        prot_emb_model=prot_emb_model,
+    )
+    train_table = tables[0]
+    if len(train_table) > 0:
+        return loaders, tables
+
+    sig = inspect.signature(create_dataloaders)
+    relaxed_kwargs = {}
+    for param_name, param in sig.parameters.items():
+        if param_name.startswith("min_") and isinstance(param.default, int) and param.default > 1:
+            relaxed_kwargs[param_name] = 1
+
+    if relaxed_kwargs:
+        print(f"Dataset '{dataset}' had 0 rows after default filters; retrying with {relaxed_kwargs}")
+        loaders, tables = create_dataloaders(
+            dataset,
+            tokenizer=tokenizer,
+            batch_size=config.batch_size,
+            train_frac=config.train_frac,
+            val_frac=config.val_frac,
+            test_frac=config.test_frac,
+            random_state=config.seed,
+            device=device,
+            groups_per_batch=config.groups_per_batch,
+            restrict_drug_ids=None,
+            prot_emb_model=prot_emb_model,
+            **relaxed_kwargs,
+        )
+        train_table = tables[0]
+
+    if len(train_table) == 0:
+        raise RuntimeError(
+            f"Dataset '{dataset}' produced 0 training interactions after filtering. "
+            f"Verify that `data/{dataset}` contains the full interaction table."
+        )
+
+    return loaders, tables
 
 
 def _is_csv_path(value):
@@ -579,20 +694,17 @@ def _extract_libraries_by_target(libraries, num_targets, tokenizer):
 
 def _postprocess_smiles(molecules, valid_only = True, unique = True):
     """Validate and optionally deduplicate canonical SMILES strings."""
+    candidates = (
+        [safe_smiles(mol, canonical=True) for mol in to_mols(molecules)]
+        if valid_only
+        else list(molecules)
+    )
     results = []
     seen = set()
 
-    for smi in molecules:
-        if not smi:
+    for canonical in candidates:
+        if not canonical:
             continue
-        if valid_only:
-            mol = Chem.MolFromSmiles(smi)
-            if mol is None:
-                continue
-            canonical = Chem.MolToSmiles(mol)
-        else:
-            canonical = smi
-
         if unique:
             if canonical in seen:
                 continue
@@ -615,20 +727,11 @@ def train_selvaegen(dataset, config = None, save_dir = None, device = None, prot
         device=resolved_device,
         protein_encoder=protein_encoder,
     )
+    _ensure_drug_fingerprints(dataset, fp_dim=cfg.fp_dim)
 
     tokenizer = load_tokenizer(dataset, use_selfies=cfg.use_selfies)
-    (train_loader, val_loader, test_loader), (train_table, val_table, _) = create_dataloaders(
-        dataset,
-        tokenizer=tokenizer,
-        batch_size=cfg.batch_size,
-        train_frac=cfg.train_frac,
-        val_frac=cfg.val_frac,
-        test_frac=cfg.test_frac,
-        random_state=cfg.seed,
-        device=resolved_device,
-        groups_per_batch=cfg.groups_per_batch,
-        restrict_drug_ids=None,
-        prot_emb_model=prot_emb_model,
+    (train_loader, val_loader, test_loader), (train_table, val_table, _) = _build_dataloaders(
+        dataset, tokenizer, cfg, resolved_device, prot_emb_model
     )
 
     protein_dim = int(train_loader.protein_embs.shape[1])

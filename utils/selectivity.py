@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .losses import CompositeLoss
+from .losses import CompositeLoss, build_interaction_similarities
 
 
 def orient(score_a, score_b, gap):
@@ -169,7 +169,7 @@ class SelectivityObjective:
         device = mu.device
         partner_emb = self.panel.embeddings[torch.as_tensor(proteins, device=device)]
         gap = (affinities - torch.as_tensor(partner_affinity, device=device)) \
-                * torch.as_tensor(found, device=device)
+            * torch.as_tensor(found, device=device)
 
         return orient(self.latent_score(model, mu, prot_emb), self.latent_score(model, mu, partner_emb), gap)
 
@@ -211,10 +211,25 @@ class SelectivityObjective:
 
 def build_objective(train_table, protein_embs, num_drugs, num_proteins, pad_id,
                     panel_size=3, seed=0, device="cpu", freeze_panel=False,
-                    val_table=None, **loss_kwargs):
+                    val_table=None, similarity_metric="tanimoto",
+                    similarity_threshold=12.1, **loss_kwargs):
     """The criterion SelVAEGen trains against, with its split-specific lookups."""
     panel = TargetPanel(train_table, protein_embs, num_drugs, num_proteins, panel_size=panel_size, device=device)
     pool = SelectivityPool(train_table, seed=seed)
+
+    drug_sim, protein_sim = build_interaction_similarities(
+        train_table,
+        n_drugs=num_drugs,
+        n_proteins=num_proteins,
+        metric=similarity_metric,
+        threshold=similarity_threshold,
+    )
+    criterion = CompositeLoss(
+        pad_id=pad_id,
+        drug_similarity=drug_sim.to(device),
+        protein_similarity=protein_sim.to(device),
+        **loss_kwargs,
+    )
 
     eval_panel = eval_pool = None
     if val_table is not None and len(val_table):
@@ -222,6 +237,6 @@ def build_objective(train_table, protein_embs, num_drugs, num_proteins, pad_id,
         eval_panel = TargetPanel(combined, protein_embs, num_drugs, num_proteins, panel_size=panel_size, device=device)
         eval_pool = SelectivityPool(combined, seed=seed)
 
-    return SelectivityObjective(panel, pool, CompositeLoss(pad_id=pad_id, **loss_kwargs),
+    return SelectivityObjective(panel, pool, criterion,
                                 seed=seed, freeze_panel=freeze_panel,
                                 eval_panel=eval_panel, eval_pool=eval_pool)
