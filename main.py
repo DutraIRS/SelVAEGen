@@ -1,0 +1,746 @@
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+import sys
+import time
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+from rdkit import Chem
+import torch
+
+ROOT_DIR = Path(__file__).resolve().parent
+if not (ROOT_DIR / "models").exists():
+    ROOT_DIR = ROOT_DIR.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from models.sel_vae_gen import build_selvaegen
+from utils import data_tools
+from utils.data_tools import create_dataloaders, load_tokenizer, reset_loader_epoch
+from utils.experiment_tools import (
+    finish_run,
+    generate_libraries,
+    max_atoms,
+    measured_no_bond_weight,
+    run_training_concurrently,
+    setup_compute,
+    token_swap,
+)
+from utils.selectivity import build_objective
+
+DEFAULT_BRANCH_FLAGS = {
+    "gnn_encoder": False,
+    "seq_encoder": True,
+    "gnn_decoder": False,
+    "seq_decoder": True,
+}
+
+DEFAULT_PARAMS = {
+    "learning_rate": 1e-4,
+    "weight_decay": 1e-5,
+    "fusion_dim": 512,
+    "seq_layers": 4,
+    "seq_heads": 8,
+    "seq_ff_dim": 1024,
+    "seq_dropout": 0.1,
+    "panel_size": 3,
+    "w_seq": 4.0,
+    "w_graph": 1.0,
+    "w_kl_mean": 0.02,
+    "w_kl_var": 1.0,
+    "w_affinity": 1.0,
+    "w_selectivity": 1.0,
+    "w_distributional": 1.0,
+    "affinity_rank_margin": 10.0,
+    "selectivity_rank_margin": 10.0,
+    "direction_weight": 0.5,
+    "distribution_mean_margin": 10.0,
+    "distribution_effect_margin": 2.0,
+}
+
+OPTIMIZER_KEYS = ("learning_rate", "weight_decay")
+MODEL_KEYS = ("fusion_dim", "seq_layers", "seq_heads", "seq_ff_dim", "seq_dropout")
+OBJECTIVE_KEYS = ("panel_size",)
+REQUIRED_PROTEIN_COLUMNS = {"protein_id", "target_sequence"}
+
+DIM_TO_ENCODER = {
+    320: "facebook/esm2_t6_8M_UR50D",
+    480: "facebook/esm2_t12_35M_UR50D",
+    640: "facebook/esm2_t30_150M_UR50D",
+    960: "esmc_300m",
+    1152: "esmc_600m",
+    1280: "facebook/esm2_t33_650M_UR50D",
+    2560: "facebook/esm2_t36_3B_UR50D",
+}
+
+ProteinEncoder = Callable[[list[str]], torch.Tensor]
+
+
+@dataclass
+class SelVAEGenConfig:
+    use_selfies: bool = True
+    batch_size: int = 256
+    groups_per_batch: int = 16
+    epochs: int = 150
+    patience: int = 30
+    grad_clip: float = 50.0
+    freeze_prior_epochs: int = 10
+    freeze_panel: bool = False
+    train_frac: float = 0.8
+    val_frac: float = 0.1
+    test_frac: float = 0.1
+    seed: int = 0
+    encoder_model: str | None = None
+    branch_flags: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_BRANCH_FLAGS))
+    params: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_PARAMS))
+
+
+class DefaultSequenceEmbedder:
+    def __init__(self, expected_dim, device, model_name = None, batch_size = 16):
+        self.expected_dim = expected_dim
+        self.device = device
+        self.model_name = model_name or DIM_TO_ENCODER.get(expected_dim)
+        self.batch_size = batch_size
+        self._backend = None
+        self._model = None
+        self._tokenizer = None
+
+    def _resolve_repo_encoder(self):
+        for attr in ("embed_sequences", "encode_protein_sequences", "encode_proteins", "compute_protein_embeddings"):
+            fn = getattr(data_tools, attr, None)
+            if callable(fn):
+                return fn
+        return None
+
+    def _init_backbone(self):
+        if self._backend is not None:
+            return
+
+        if self.model_name is None:
+            raise ValueError(
+                f"No default protein encoder registered for embedding dimension {self.expected_dim}. "
+                "Specify `encoder_model` in SelVAEGenConfig or pass a custom `protein_encoder` callable."
+            )
+
+        if self.model_name.startswith("esmc_"):
+            from esm.models.esmc import ESMC
+            from esm.sdk.api import ESMProtein, LogitsConfig
+
+            self._model = ESMC.from_pretrained(self.model_name).to(self.device).eval()
+            self._esm_protein_cls = ESMProtein
+            self._esm_logits_cfg = LogitsConfig(sequence=True, return_embeddings=True)
+            self._backend = "esmc"
+            return
+
+        from transformers import AutoModel, AutoTokenizer
+
+        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        self._model = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
+        self._backend = "hf"
+
+    @torch.no_grad()
+    def __call__(self, sequences):
+        cleaned = [seq.strip().upper() for seq in sequences]
+        if any(not seq for seq in cleaned):
+            raise ValueError("Encountered empty `target_sequence` entry.")
+
+        repo_fn = self._resolve_repo_encoder()
+        if repo_fn is not None:
+            embs = torch.as_tensor(repo_fn(cleaned), dtype=torch.float32)
+            self._validate_shape(embs, len(cleaned))
+            return embs
+
+        self._init_backbone()
+        chunks = []
+
+        if self._backend == "esmc":
+            for seq in cleaned:
+                protein = self._esm_protein_cls(sequence=seq)
+                tensor = self._model.encode(protein)
+                out = self._model.logits(tensor, self._esm_logits_cfg)
+                # Exclude BOS/EOS tokens when mean-pooling residue embeddings
+                residue_embs = out.embeddings[:, 1:-1, :].mean(dim=1)
+                chunks.append(residue_embs.detach().cpu().to(torch.float32))
+        else:
+            for start in range(0, len(cleaned), self.batch_size):
+                batch = cleaned[start : start + self.batch_size]
+                encoded = self._tokenizer(
+                    batch,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                ).to(self.device)
+                hidden = self._model(**encoded).last_hidden_state
+                mask = encoded["attention_mask"].clone()
+                # Mask out CLS (index 0) and EOS tokens so pooling covers only residues
+                mask[:, 0] = 0
+                lengths = encoded["attention_mask"].sum(dim=1) - 1
+                mask[torch.arange(len(batch), device=self.device), lengths.clamp(min=0)] = 0
+                weights = mask.unsqueeze(-1).to(hidden.dtype)
+                pooled = (hidden * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
+                chunks.append(pooled.detach().cpu().to(torch.float32))
+
+        embs = torch.cat(chunks, dim=0)
+        self._validate_shape(embs, len(cleaned))
+        return embs
+
+    def _validate_shape(self, embs, expected_rows):
+        if embs.ndim != 2 or embs.shape[0] != expected_rows or embs.shape[1] != self.expected_dim:
+            raise ValueError(
+                f"Protein embedding shape mismatch: expected ({expected_rows}, {self.expected_dim}), "
+                f"got {tuple(embs.shape)}."
+            )
+
+
+class _SequenceBatchLoader:
+    def __init__(self, base_loader, embeddings, protein_table):
+        self._base = base_loader
+        if embeddings.ndim == 1:
+            embeddings = embeddings.unsqueeze(0)
+        self.protein_embs = embeddings.to(
+            device=base_loader.protein_embs.device,
+            dtype=base_loader.protein_embs.dtype,
+        )
+        self.protein_table = protein_table.reset_index(drop=True)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+@dataclass
+class SelVAEGenModel:
+    net: Any
+    tokenizer: Any
+    train_loader: Any
+    val_loader: Any
+    test_loader: Any
+    dataset: str
+    config: SelVAEGenConfig
+    device: torch.device
+    architecture: dict[str, Any]
+    protein_encoder: ProteinEncoder
+    history: list[dict[str, Any]] = field(default_factory=list)
+    best_epoch: int = 0
+    best_val_loss: float = float("nan")
+
+    def _embed_table(self, df):
+        missing = REQUIRED_PROTEIN_COLUMNS - set(df.columns)
+        if missing:
+            raise ValueError(
+                f"Input table is missing required columns {sorted(missing)}. "
+                f"Expected columns: {sorted(REQUIRED_PROTEIN_COLUMNS)}."
+            )
+        if df.empty:
+            raise ValueError("Input protein table is empty.")
+
+        clean_df = df[["protein_id", "target_sequence"]].copy()
+        clean_df["protein_id"] = clean_df["protein_id"].astype(str).str.strip()
+        clean_df["target_sequence"] = clean_df["target_sequence"].astype(str).str.strip()
+
+        embeddings = self.protein_encoder(clean_df["target_sequence"].tolist())
+        loader = _SequenceBatchLoader(self.test_loader, embeddings, clean_df)
+        return loader, clean_df["protein_id"].tolist()
+
+    @torch.no_grad()
+    def generate_for(self, protein, num_drugs = 64, seed = None, valid_only = True, unique = True):
+        """Generate candidate SMILES conditioned on target proteins.
+
+        Accepts:
+        - `str` / `Path` pointing to a CSV with columns `protein_id,target_sequence` -> returns `pd.DataFrame`
+        - `pd.DataFrame` with columns `protein_id,target_sequence` -> returns `pd.DataFrame`
+        - `str` raw amino-acid sequence -> returns `list[str]`
+        - `torch.Tensor` / `np.ndarray` precomputed embedding -> returns `list[str]`
+        """
+        self.net.eval()
+        gen_seed = self.config.seed if seed is None else seed
+
+        # 1. DataFrame or path to CSV (`protein_id,target_sequence`)
+        if isinstance(protein, pd.DataFrame) or _is_csv_path(protein):
+            df = protein if isinstance(protein, pd.DataFrame) else _read_protein_csv(protein)
+            eval_loader, protein_ids = self._embed_table(df)
+            target_indices = list(range(len(protein_ids)))
+
+            libraries = generate_libraries(
+                self.net,
+                eval_loader,
+                target_indices,
+                n_generated=num_drugs,
+                seed=gen_seed,
+                device=self.device,
+                size_loader=self.train_loader,
+            )
+            per_target_raw = _extract_libraries_by_target(libraries, len(protein_ids), self.tokenizer)
+
+            rows = []
+            for pid, raw_mols in zip(protein_ids, per_target_raw):
+                cleaned = _postprocess_smiles(raw_mols, valid_only=valid_only, unique=unique)
+                for smi in cleaned:
+                    rows.append({"protein_id": pid, "smiles": smi})
+            return pd.DataFrame(rows, columns=["protein_id", "smiles"])
+
+        # 2. Raw amino-acid sequence string
+        if isinstance(protein, str):
+            seq = protein.strip()
+            if not seq:
+                raise ValueError("Provided amino-acid sequence is empty.")
+            emb = self.protein_encoder([seq])
+            eval_loader = _SequenceBatchLoader(
+                self.test_loader,
+                emb,
+                pd.DataFrame({"protein_id": ["query_target"], "target_sequence": [seq]}),
+            )
+            libraries = generate_libraries(
+                self.net,
+                eval_loader,
+                [0],
+                n_generated=num_drugs,
+                seed=gen_seed,
+                device=self.device,
+                size_loader=self.train_loader,
+            )
+            raw_mols = _extract_libraries_by_target(libraries, 1, self.tokenizer)[0]
+            return _postprocess_smiles(raw_mols, valid_only=valid_only, unique=unique)
+
+        # 3. Precomputed embedding vector
+        if isinstance(protein, (torch.Tensor, np.ndarray)):
+            emb = torch.as_tensor(protein, dtype=torch.float32)
+            eval_loader = _SequenceBatchLoader(
+                self.test_loader,
+                emb,
+                pd.DataFrame({"protein_id": ["embedding_target"]}),
+            )
+            libraries = generate_libraries(
+                self.net,
+                eval_loader,
+                [0],
+                n_generated=num_drugs,
+                seed=gen_seed,
+                device=self.device,
+                size_loader=self.train_loader,
+            )
+            raw_mols = _extract_libraries_by_target(libraries, 1, self.tokenizer)[0]
+            return _postprocess_smiles(raw_mols, valid_only=valid_only, unique=unique)
+
+        raise TypeError(f"Unsupported `protein` input type: {type(protein).__name__}.")
+
+    def save(self, directory):
+        """Persist model weights, configuration, and architecture metadata to a directory."""
+        out_dir = Path(directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "dataset": self.dataset,
+                "config": asdict(self.config),
+                "architecture": self.architecture,
+                "best_epoch": self.best_epoch,
+                "best_val_loss": self.best_val_loss,
+                "state_dict": self.net.state_dict(),
+            },
+            out_dir / "selvaegen_bundle.pt",
+        )
+        return out_dir
+
+    @classmethod
+    def load(cls, directory, device = None, protein_encoder = None):
+        """Restore a saved SelVAEGenModel bundle from disk."""
+        resolved_device = setup_compute() if device is None else torch.device(device)
+        bundle_path = Path(directory) / "selvaegen_bundle.pt"
+        payload = torch.load(bundle_path, map_location=resolved_device, weights_only=False)
+
+        config = SelVAEGenConfig(**payload["config"])
+        dataset = payload["dataset"]
+        arch = payload["architecture"]
+
+        tokenizer = load_tokenizer(dataset, use_selfies=config.use_selfies)
+        (train_loader, val_loader, test_loader), (train_table, val_table, _) = create_dataloaders(
+            dataset,
+            tokenizer=tokenizer,
+            batch_size=config.batch_size,
+            train_frac=config.train_frac,
+            val_frac=config.val_frac,
+            test_frac=config.test_frac,
+            random_state=config.seed,
+            device=resolved_device,
+            groups_per_batch=config.groups_per_batch,
+            restrict_drug_ids=None,
+        )
+
+        _, model_params, objective_params, loss_params = _split_params(config.params)
+        criterion = build_objective(
+            train_table,
+            train_loader.protein_embs,
+            len(train_loader.drug_token_table),
+            len(train_loader.protein_table),
+            pad_id=tokenizer.pad_id,
+            seed=config.seed,
+            device=resolved_device,
+            freeze_panel=config.freeze_panel,
+            val_table=val_table,
+            no_bond_weight=arch["no_bond_weight"],
+            **objective_params,
+            **loss_params,
+        )
+        net = build_selvaegen(
+            tokenizer,
+            arch["protein_dim"],
+            arch["nodes"],
+            arch["smiles_len"],
+            criterion=criterion,
+            fingerprint_dim=arch["fingerprint_dim"],
+            **config.branch_flags,
+            **model_params,
+        ).to(resolved_device)
+        net.load_state_dict(payload["state_dict"])
+        net.eval()
+
+        encoder = protein_encoder or DefaultSequenceEmbedder(
+            expected_dim=arch["protein_dim"],
+            device=resolved_device,
+            model_name=config.encoder_model,
+        )
+
+        return cls(
+            net=net,
+            tokenizer=tokenizer,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            test_loader=test_loader,
+            dataset=dataset,
+            config=config,
+            device=resolved_device,
+            architecture=arch,
+            protein_encoder=encoder,
+            best_epoch=payload.get("best_epoch", 0),
+            best_val_loss=payload.get("best_val_loss", float("nan")),
+        )
+
+
+def _is_csv_path(value):
+    if isinstance(value, Path):
+        return True
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped.lower().endswith(".csv") or Path(stripped).is_file()
+    return False
+
+
+def _read_protein_csv(path):
+    csv_path = Path(path)
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Protein CSV file not found: {csv_path}")
+    return pd.read_csv(csv_path)
+
+
+def _split_params(params):
+    optimizer = {k: params[k] for k in OPTIMIZER_KEYS if k in params}
+    model = {k: params[k] for k in MODEL_KEYS if k in params}
+    objective = {k: params[k] for k in OBJECTIVE_KEYS if k in params}
+    loss = {
+        k: v
+        for k, v in params.items()
+        if k not in OPTIMIZER_KEYS + MODEL_KEYS + OBJECTIVE_KEYS
+    }
+    return optimizer, model, objective, loss
+
+
+def _extract_libraries_by_target(libraries, num_targets, tokenizer):
+    """Normalize output structures from `generate_libraries` into one raw SMILES list per target."""
+    branch_data = libraries
+    if isinstance(libraries, dict):
+        for preferred_branch in ("seq", "joint", "gnn"):
+            if preferred_branch in libraries:
+                branch_data = libraries[preferred_branch]
+                break
+        else:
+            branch_data = next(iter(libraries.values()))
+
+    per_target_items = []
+    if isinstance(branch_data, dict):
+        for idx in range(num_targets):
+            if idx not in branch_data:
+                raise KeyError(f"Target index {idx} missing from generated libraries.")
+            per_target_items.append(branch_data[idx])
+    elif isinstance(branch_data, (torch.Tensor, np.ndarray)):
+        arr = branch_data.detach().cpu().tolist() if isinstance(branch_data, torch.Tensor) else branch_data.tolist()
+        per_target_items = arr
+    elif isinstance(branch_data, (list, tuple)):
+        per_target_items = list(branch_data)
+    else:
+        raise TypeError(f"Unexpected container type returned by generate_libraries: {type(branch_data).__name__}")
+
+    decoded_per_target = []
+    for items in per_target_items:
+        if isinstance(items, torch.Tensor):
+            items = items.detach().cpu().tolist()
+        elif isinstance(items, np.ndarray):
+            items = items.tolist()
+
+        smiles_list = []
+        for item in items:
+            smiles_list.append(item if isinstance(item, str) else tokenizer.decode(item))
+        decoded_per_target.append(smiles_list)
+
+    return decoded_per_target
+
+
+def _postprocess_smiles(molecules, valid_only = True, unique = True):
+    """Validate and optionally deduplicate canonical SMILES strings."""
+    results = []
+    seen = set()
+
+    for smi in molecules:
+        if not smi:
+            continue
+        if valid_only:
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                continue
+            canonical = Chem.MolToSmiles(mol)
+        else:
+            canonical = smi
+
+        if unique:
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+        results.append(canonical)
+
+    return results
+
+
+def train_selvaegen(dataset, config = None, save_dir = None, device = None, protein_encoder = None):
+    cfg = SelVAEGenConfig() if config is None else config
+    resolved_device = setup_compute() if device is None else torch.device(device)
+
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+
+    tokenizer = load_tokenizer(dataset, use_selfies=cfg.use_selfies)
+    (train_loader, val_loader, test_loader), (train_table, val_table, _) = create_dataloaders(
+        dataset,
+        tokenizer=tokenizer,
+        batch_size=cfg.batch_size,
+        train_frac=cfg.train_frac,
+        val_frac=cfg.val_frac,
+        test_frac=cfg.test_frac,
+        random_state=cfg.seed,
+        device=resolved_device,
+        groups_per_batch=cfg.groups_per_batch,
+        restrict_drug_ids=None,
+    )
+
+    protein_dim = int(train_loader.protein_embs.shape[1])
+    smiles_len = int(train_loader.drug_token_table.shape[1])
+    fingerprint_dim = int(train_loader.fingerprint_table.shape[1])
+    nodes = int(max_atoms(train_loader, val_loader))
+    no_bond_weight = float(measured_no_bond_weight(train_loader))
+
+    optimizer_params, model_params, objective_params, loss_params = _split_params(cfg.params)
+    criterion = build_objective(
+        train_table,
+        train_loader.protein_embs,
+        len(train_loader.drug_token_table),
+        len(train_loader.protein_table),
+        pad_id=tokenizer.pad_id,
+        seed=cfg.seed,
+        device=resolved_device,
+        freeze_panel=cfg.freeze_panel,
+        val_table=val_table,
+        no_bond_weight=no_bond_weight,
+        **objective_params,
+        **loss_params,
+    )
+    net = build_selvaegen(
+        tokenizer,
+        protein_dim,
+        nodes,
+        smiles_len,
+        criterion=criterion,
+        fingerprint_dim=fingerprint_dim,
+        **cfg.branch_flags,
+        **model_params,
+    ).to(resolved_device)
+
+    optimizer = torch.optim.AdamW(
+        net.parameters(),
+        lr=optimizer_params["learning_rate"],
+        weight_decay=optimizer_params["weight_decay"],
+    )
+
+    def on_epoch_start(epoch):
+        net.set_protein_prior_trainable(epoch > cfg.freeze_prior_epochs)
+        net.criterion.set_epoch(epoch)
+
+    arm = {
+        "label": "SelVAEGen",
+        "model": net,
+        "optimizer": optimizer,
+        "scheduler": None,
+        "on_epoch_start": on_epoch_start,
+        "on_epoch_end": lambda _epoch: None,
+        "prepare": token_swap(train_loader.drug_token_table),
+        "diagnostics": net.criterion.geometry,
+    }
+
+    reset_loader_epoch(train_loader)
+    started = time.perf_counter()
+    trained = run_training_concurrently(
+        [arm],
+        train_loader,
+        val_loader,
+        cfg.epochs,
+        grad_clip=cfg.grad_clip,
+        patience=cfg.patience,
+        label=f"{dataset} seed{cfg.seed} ",
+    )
+    history, best_state, best_epoch, best_loss = trained["SelVAEGen"]
+    elapsed = time.perf_counter() - started
+
+    if best_state is not None:
+        net.load_state_dict(best_state)
+    net.eval()
+
+    architecture = {
+        "protein_dim": protein_dim,
+        "nodes": nodes,
+        "smiles_len": smiles_len,
+        "fingerprint_dim": fingerprint_dim,
+        "no_bond_weight": no_bond_weight,
+    }
+    encoder = protein_encoder or DefaultSequenceEmbedder(
+        expected_dim=protein_dim,
+        device=resolved_device,
+        model_name=cfg.encoder_model,
+    )
+    wrapper = SelVAEGenModel(
+        net=net,
+        tokenizer=tokenizer,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        test_loader=test_loader,
+        dataset=dataset,
+        config=cfg,
+        device=resolved_device,
+        architecture=architecture,
+        protein_encoder=encoder,
+        history=history,
+        best_epoch=best_epoch,
+        best_val_loss=best_loss,
+    )
+
+    if save_dir is not None:
+        out_path = Path(save_dir)
+        finish_run(
+            history,
+            net,
+            elapsed,
+            out_path,
+            grad_clip=cfg.grad_clip,
+            state=best_state,
+        )
+        wrapper.save(out_path)
+
+    return wrapper
+
+
+def load_selvaegen(directory, device = None, protein_encoder = None):
+    """Load a trained SelVAEGenModel from a checkpoint directory."""
+    return SelVAEGenModel.load(directory, device=device, protein_encoder=protein_encoder)
+
+
+def generate_for(model, protein, num_drugs = 64, seed = None, valid_only = True, unique = True):
+    """Generate candidate molecules for target proteins using a trained SelVAEGenModel."""
+    return model.generate_for(
+        protein=protein,
+        num_drugs=num_drugs,
+        seed=seed,
+        valid_only=valid_only,
+        unique=unique,
+    )
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser(description="Train and sample from SelVAEGen.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    train_cmd = subparsers.add_parser("train", help="Train SelVAEGen on a dataset.")
+    train_cmd.add_argument("--dataset", required=True, help="Dataset name (e.g., kiba, bindingdb, papyrus, davis).")
+    train_cmd.add_argument("--save-dir", required=True, help="Output directory for checkpoints and training logs.")
+    train_cmd.add_argument("--epochs", type=int, default=150)
+    train_cmd.add_argument("--patience", type=int, default=30)
+    train_cmd.add_argument("--batch-size", type=int, default=256)
+    train_cmd.add_argument("--seed", type=int, default=0)
+    train_cmd.add_argument("--smiles", action="store_true", help="Use SMILES instead of SELFIES.")
+    train_cmd.add_argument(
+        "--encoder-model",
+        default=None,
+        help="Optional protein PLM identifier (e.g., esmc_300m, facebook/esm2_t33_650M_UR50D).",
+    )
+
+    gen_cmd = subparsers.add_parser("generate", help="Generate molecules for target proteins.")
+    gen_cmd.add_argument("--checkpoint", required=True, help="Directory saved by train.")
+    target_group = gen_cmd.add_mutually_exclusive_group(required=True)
+    target_group.add_argument(
+        "--proteins",
+        help="Path to CSV containing `protein_id,target_sequence` columns.",
+    )
+    target_group.add_argument(
+        "--sequence",
+        help="Single raw amino-acid sequence string.",
+    )
+    gen_cmd.add_argument("--num-drugs", type=int, default=64)
+    gen_cmd.add_argument("--seed", type=int, default=None)
+    gen_cmd.add_argument(
+        "--output",
+        default=None,
+        help="Output CSV path when using --proteins, or newline-delimited SMILES path when using --sequence.",
+    )
+
+    return parser.parse_args()
+
+
+def main():
+    args = _parse_args()
+
+    if args.command == "train":
+        config = SelVAEGenConfig(
+            use_selfies=not args.smiles,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+            patience=args.patience,
+            seed=args.seed,
+            encoder_model=args.encoder_model,
+        )
+        model = train_selvaegen(args.dataset, config=config, save_dir=args.save_dir)
+        print(f"Training complete. Best epoch: {model.best_epoch} | Best val loss: {model.best_val_loss:.4f}")
+        return
+
+    if args.command == "generate":
+        model = load_selvaegen(args.checkpoint)
+        if args.proteins is not None:
+            result_df = generate_for(model, protein=args.proteins, num_drugs=args.num_drugs, seed=args.seed)
+            assert isinstance(result_df, pd.DataFrame)
+            if args.output:
+                out_path = Path(args.output)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                result_df.to_csv(out_path, index=False)
+            else:
+                print(result_df.to_csv(index=False), end="")
+        else:
+            molecules = generate_for(model, protein=args.sequence, num_drugs=args.num_drugs, seed=args.seed)
+            assert isinstance(molecules, list)
+            if args.output:
+                out_path = Path(args.output)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text("\n".join(molecules) + "\n", encoding="utf-8")
+            else:
+                for smi in molecules:
+                    print(smi)
+
+
+if __name__ == "__main__":
+    main()
