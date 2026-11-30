@@ -66,6 +66,7 @@ OPTIMIZER_KEYS = ("learning_rate", "weight_decay")
 MODEL_KEYS = ("fusion_dim", "seq_layers", "seq_heads", "seq_ff_dim", "seq_dropout")
 OBJECTIVE_KEYS = ("panel_size",)
 REQUIRED_PROTEIN_COLUMNS = {"protein_id", "target_sequence"}
+SEQUENCE_COLUMN_CANDIDATES = ("target_sequence", "sequence", "protein_sequence", "seq", "aa_seq")
 
 DIM_TO_ENCODER = {
     320: "facebook/esm2_t6_8M_UR50D",
@@ -75,6 +76,19 @@ DIM_TO_ENCODER = {
     1152: "esmc_600m",
     1280: "facebook/esm2_t33_650M_UR50D",
     2560: "facebook/esm2_t36_3B_UR50D",
+}
+
+SHORT_TO_HF_ENCODER = {
+    "esm2_t6_8M": "facebook/esm2_t6_8M_UR50D",
+    "esm2_t6_8M_UR50D": "facebook/esm2_t6_8M_UR50D",
+    "esm2_t12_35M": "facebook/esm2_t12_35M_UR50D",
+    "esm2_t12_35M_UR50D": "facebook/esm2_t12_35M_UR50D",
+    "esm2_t30_150M": "facebook/esm2_t30_150M_UR50D",
+    "esm2_t30_150M_UR50D": "facebook/esm2_t30_150M_UR50D",
+    "esm2_t33_650M": "facebook/esm2_t33_650M_UR50D",
+    "esm2_t33_650M_UR50D": "facebook/esm2_t33_650M_UR50D",
+    "esm2_t36_3B": "facebook/esm2_t36_3B_UR50D",
+    "esm2_t36_3B_UR50D": "facebook/esm2_t36_3B_UR50D",
 }
 
 ProteinEncoder = Callable[[list[str]], torch.Tensor]
@@ -100,10 +114,11 @@ class SelVAEGenConfig:
 
 
 class DefaultSequenceEmbedder:
-    def __init__(self, expected_dim, device, model_name = None, batch_size = 16):
+    def __init__(self, expected_dim = None, device = None, model_name = None, batch_size = 16):
         self.expected_dim = expected_dim
-        self.device = device
-        self.model_name = model_name or DIM_TO_ENCODER.get(expected_dim)
+        self.device = setup_compute() if device is None else torch.device(device)
+        resolved_name = model_name or (DIM_TO_ENCODER.get(expected_dim) if expected_dim is not None else None)
+        self.model_name = SHORT_TO_HF_ENCODER.get(resolved_name, resolved_name) if resolved_name else None
         self.batch_size = batch_size
         self._backend = None
         self._model = None
@@ -138,8 +153,9 @@ class DefaultSequenceEmbedder:
 
         from transformers import AutoModel, AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self._model = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
+        hf_id = self.model_name if "/" in self.model_name else f"facebook/{self.model_name}"
+        self._tokenizer = AutoTokenizer.from_pretrained(hf_id)
+        self._model = AutoModel.from_pretrained(hf_id).to(self.device).eval()
         self._backend = "hf"
 
     @torch.no_grad()
@@ -162,7 +178,6 @@ class DefaultSequenceEmbedder:
                 protein = self._esm_protein_cls(sequence=seq)
                 tensor = self._model.encode(protein)
                 out = self._model.logits(tensor, self._esm_logits_cfg)
-                # Exclude BOS/EOS tokens when mean-pooling residue embeddings
                 residue_embs = out.embeddings[:, 1:-1, :].mean(dim=1)
                 chunks.append(residue_embs.detach().cpu().to(torch.float32))
         else:
@@ -176,7 +191,6 @@ class DefaultSequenceEmbedder:
                 ).to(self.device)
                 hidden = self._model(**encoded).last_hidden_state
                 mask = encoded["attention_mask"].clone()
-                # Mask out CLS (index 0) and EOS tokens so pooling covers only residues
                 mask[:, 0] = 0
                 lengths = encoded["attention_mask"].sum(dim=1) - 1
                 mask[torch.arange(len(batch), device=self.device), lengths.clamp(min=0)] = 0
@@ -189,7 +203,9 @@ class DefaultSequenceEmbedder:
         return embs
 
     def _validate_shape(self, embs, expected_rows):
-        if embs.ndim != 2 or embs.shape[0] != expected_rows or embs.shape[1] != self.expected_dim:
+        if embs.ndim != 2 or embs.shape[0] != expected_rows:
+            raise ValueError(f"Protein embedding row mismatch: expected {expected_rows}, got {tuple(embs.shape)}.")
+        if self.expected_dim is not None and embs.shape[1] != self.expected_dim:
             raise ValueError(
                 f"Protein embedding shape mismatch: expected ({expected_rows}, {self.expected_dim}), "
                 f"got {tuple(embs.shape)}."
@@ -258,7 +274,6 @@ class SelVAEGenModel:
         self.net.eval()
         gen_seed = self.config.seed if seed is None else seed
 
-        # 1. DataFrame or path to CSV (`protein_id,target_sequence`)
         if isinstance(protein, pd.DataFrame) or _is_csv_path(protein):
             df = protein if isinstance(protein, pd.DataFrame) else _read_protein_csv(protein)
             eval_loader, protein_ids = self._embed_table(df)
@@ -282,7 +297,6 @@ class SelVAEGenModel:
                     rows.append({"protein_id": pid, "smiles": smi})
             return pd.DataFrame(rows, columns=["protein_id", "smiles"])
 
-        # 2. Raw amino-acid sequence string
         if isinstance(protein, str):
             seq = protein.strip()
             if not seq:
@@ -305,7 +319,6 @@ class SelVAEGenModel:
             raw_mols = _extract_libraries_by_target(libraries, 1, self.tokenizer)[0]
             return _postprocess_smiles(raw_mols, valid_only=valid_only, unique=unique)
 
-        # 3. Precomputed embedding vector
         if isinstance(protein, (torch.Tensor, np.ndarray)):
             emb = torch.as_tensor(protein, dtype=torch.float32)
             eval_loader = _SequenceBatchLoader(
@@ -354,6 +367,9 @@ class SelVAEGenModel:
         config = SelVAEGenConfig(**payload["config"])
         dataset = payload["dataset"]
         arch = payload["architecture"]
+        prot_emb_model = arch.get("prot_emb_model") or _resolve_prot_emb_model(
+            dataset, config.encoder_model, resolved_device
+        )
 
         tokenizer = load_tokenizer(dataset, use_selfies=config.use_selfies)
         (train_loader, val_loader, test_loader), (train_table, val_table, _) = create_dataloaders(
@@ -367,6 +383,7 @@ class SelVAEGenModel:
             device=resolved_device,
             groups_per_batch=config.groups_per_batch,
             restrict_drug_ids=None,
+            prot_emb_model=prot_emb_model,
         )
 
         _, model_params, objective_params, loss_params = _split_params(config.params)
@@ -400,7 +417,7 @@ class SelVAEGenModel:
         encoder = protein_encoder or DefaultSequenceEmbedder(
             expected_dim=arch["protein_dim"],
             device=resolved_device,
-            model_name=config.encoder_model,
+            model_name=config.encoder_model or prot_emb_model,
         )
 
         return cls(
@@ -417,6 +434,79 @@ class SelVAEGenModel:
             best_epoch=payload.get("best_epoch", 0),
             best_val_loss=payload.get("best_val_loss", float("nan")),
         )
+
+
+def _dataset_dir(dataset):
+    data_root = Path(getattr(data_tools, "DATA", ROOT_DIR / "data"))
+    return data_root / dataset
+
+
+def _extract_dataset_sequences(data_dir):
+    proteins_csv = data_dir / "proteins.csv"
+    if proteins_csv.exists():
+        df = pd.read_csv(proteins_csv)
+        for col in SEQUENCE_COLUMN_CANDIDATES:
+            if col in df.columns:
+                return df[col].astype(str).tolist()
+
+    for candidate in sorted(data_dir.glob("*.csv")):
+        df = pd.read_csv(candidate)
+        for col in SEQUENCE_COLUMN_CANDIDATES:
+            if col in df.columns:
+                id_cols = [c for c in ("protein_id", "target_id", "uniprot_id", "id") if c in df.columns]
+                if id_cols:
+                    return df.drop_duplicates(subset=[id_cols[0]])[col].astype(str).tolist()
+                return df[col].drop_duplicates().astype(str).tolist()
+
+    return None
+
+
+def _resolve_prot_emb_model(dataset, encoder_model, device, protein_encoder = None):
+    """Find an existing `protein_embs_<model>.pt` file or compute & cache it from dataset sequences."""
+    data_dir = _dataset_dir(dataset)
+    if not data_dir.exists():
+        raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
+
+    existing_files = sorted(data_dir.glob("protein_embs_*.pt"))
+    existing_models = [p.stem[len("protein_embs_"):] for p in existing_files]
+
+    if encoder_model is not None:
+        key = encoder_model.split("/")[-1]
+        if (data_dir / f"protein_embs_{encoder_model}.pt").exists():
+            return encoder_model
+        if (data_dir / f"protein_embs_{key}.pt").exists():
+            return key
+        target_key = key
+        hf_or_esmc_name = encoder_model
+    else:
+        if "esmc_600m" in existing_models:
+            return "esmc_600m"
+        if existing_models:
+            chosen = existing_models[0]
+            print(f"Using available protein embeddings: protein_embs_{chosen}.pt")
+            return chosen
+        target_key = "esmc_300m"
+        hf_or_esmc_name = "esmc_300m"
+
+    target_path = data_dir / f"protein_embs_{target_key}.pt"
+    sequences = _extract_dataset_sequences(data_dir)
+    if not sequences:
+        available_msg = (
+            f"Available embedding files in {data_dir}: {[p.name for p in existing_files]}"
+            if existing_files
+            else f"No protein_embs_*.pt files or protein sequence CSVs were found in {data_dir}."
+        )
+        raise FileNotFoundError(f"Missing protein embeddings file: {target_path}. {available_msg}")
+
+    print(f"Precomputing protein embeddings ({hf_or_esmc_name}) -> {target_path}")
+    embedder = protein_encoder or DefaultSequenceEmbedder(
+        expected_dim=None,
+        device=device,
+        model_name=hf_or_esmc_name,
+    )
+    embs = embedder(sequences).cpu()
+    torch.save(embs, target_path)
+    return target_key
 
 
 def _is_csv_path(value):
@@ -519,6 +609,13 @@ def train_selvaegen(dataset, config = None, save_dir = None, device = None, prot
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
+    prot_emb_model = _resolve_prot_emb_model(
+        dataset,
+        encoder_model=cfg.encoder_model,
+        device=resolved_device,
+        protein_encoder=protein_encoder,
+    )
+
     tokenizer = load_tokenizer(dataset, use_selfies=cfg.use_selfies)
     (train_loader, val_loader, test_loader), (train_table, val_table, _) = create_dataloaders(
         dataset,
@@ -531,6 +628,7 @@ def train_selvaegen(dataset, config = None, save_dir = None, device = None, prot
         device=resolved_device,
         groups_per_batch=cfg.groups_per_batch,
         restrict_drug_ids=None,
+        prot_emb_model=prot_emb_model,
     )
 
     protein_dim = int(train_loader.protein_embs.shape[1])
@@ -610,11 +708,12 @@ def train_selvaegen(dataset, config = None, save_dir = None, device = None, prot
         "smiles_len": smiles_len,
         "fingerprint_dim": fingerprint_dim,
         "no_bond_weight": no_bond_weight,
+        "prot_emb_model": prot_emb_model,
     }
     encoder = protein_encoder or DefaultSequenceEmbedder(
         expected_dim=protein_dim,
         device=resolved_device,
-        model_name=cfg.encoder_model,
+        model_name=cfg.encoder_model or prot_emb_model,
     )
     wrapper = SelVAEGenModel(
         net=net,
